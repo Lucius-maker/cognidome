@@ -1,0 +1,19 @@
+# 从一个已有模型派生，限制线程数与上下文。
+# 用途：CPU 推理时避免吃满所有核心导致过热降频甚至关机。
+#
+#   ollama create cognidome-safe -f Modelfile.example
+#   COGNI_MODEL=cognidome-safe python3 server.py
+
+FROM llama3.1:8b
+
+# 只用 8 个线程；按你的 CPU 核心数调整（建议 ≤ 物理核心数的一半）
+PARAMETER num_thread 8
+
+# 上下文长度。Cherry Studio 之类的客户端会在请求里覆盖它，
+# 但 Ollama CLI 和本项目的默认值都以此为准。
+PARAMETER num_ctx 4096
+
+# 单次回答上限，防止小模型陷入复读时无限输出
+PARAMETER num_predict 512
+
+PARAMETER temperature 0.7

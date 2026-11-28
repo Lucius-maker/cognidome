@@ -1,0 +1,25 @@
+# 运行时数据
+data.db
+data.db-*
+*.log
+url.txt
+
+# 隧道配置与凭据
+cfd.yml
+empty.yml
+
+# Python
+__pycache__/
+*.pyc
+
+# 设计过程中的备选图标（不发布）
+static/icon-a.svg
+static/icon-b.svg
+static/icon-c.svg
+static/mark-v*.svg
+static/icons.html
+static/common.min.js
+static/github-dark.min.css
+
+# 运行日志
+log.txt
