@@ -2,6 +2,32 @@ import http.server, http.client, json, os, sqlite3, hashlib, secrets, time, re, 
 
 ALLOW_REGISTER = os.environ.get('COGNI_ALLOW_REGISTER', '1') == '1'
 GEN_LOCK = threading.Semaphore(1)          # 同时只允许一个生成任务
+GEN_SINCE = [0.0]
+
+
+def gen_try_acquire():
+    now = time.time()
+    if GEN_LOCK.acquire(blocking=False):
+        GEN_SINCE[0] = now
+        return True
+    if GEN_SINCE[0] and now - GEN_SINCE[0] > 600:      # 卡死超过 10 分钟，强制回收
+        try:
+            GEN_LOCK.release()
+        except Exception:
+            pass
+        GEN_SINCE[0] = 0.0
+        if GEN_LOCK.acquire(blocking=False):
+            GEN_SINCE[0] = now
+            return True
+    return False
+
+
+def gen_release():
+    GEN_SINCE[0] = 0.0
+    try:
+        GEN_LOCK.release()
+    except Exception:
+        pass
 LOGIN_FAILS = {}
 LOGIN_LOCK = threading.Lock()
 LOGIN_MAX_FAILS = 10
@@ -695,6 +721,15 @@ class H(http.server.BaseHTTPRequestHandler):
         self._json(404, {'error': 'not found'})
 
     def do_POST(self):
+        self._gen_acquired = False
+        try:
+            return self._do_post_inner()
+        finally:
+            if getattr(self, '_gen_acquired', False):
+                gen_release()
+                self._gen_acquired = False
+
+    def _do_post_inner(self):
         # 先把请求体读干净。否则提前返回（401/403/404）会让长连接错位，
         # 下一个请求被解析成 "<body>POST /chat" 这种畸形请求行。
         self._raw = self._read_raw()
@@ -807,13 +842,9 @@ class H(http.server.BaseHTTPRequestHandler):
             hist = c.execute('SELECT role, content FROM msgs WHERE conv_id = ? ORDER BY id', (cid,)).fetchall()
             c.close()
 
-            if not GEN_LOCK.acquire(blocking=False):
-                c = db(); c.close()
+            if not gen_try_acquire():
                 return self._json(429, {'error': '模型正在回答上一个问题，稍等几秒再发'})
-            try:
-                pass
-            finally:
-                pass
+            self._gen_acquired = True
             payload = {
                 'model': MODEL,
                 'messages': [{'role': r['role'], 'content': r['content']} for r in hist][-12:],
@@ -822,21 +853,55 @@ class H(http.server.BaseHTTPRequestHandler):
                             'temperature': 0.7, 'num_predict': NUM_PREDICT},
                 'keep_alive': KEEP_ALIVE,
             }
-            try:
-                conn = http.client.HTTPConnection(*OLLAMA, timeout=600)
-                conn.request('POST', '/api/chat', body=json.dumps(payload),
-                             headers={'Content-Type': 'application/json'})
-                resp = conn.getresponse()
-            except Exception as e:
-                try: GEN_LOCK.release()
-                except Exception: pass
-                return self._json(502, {'error': str(e)})
-
+            # 先把响应头发给客户端，再连 Ollama。
+            # 否则长提示词预填充期间（CPU 上可能超过 100 秒）一个字节都不回，
+            # Cloudflare 会因为等不到响应头直接 524 掐断连接。
             self.send_response(200)
             self.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
             self.send_header('Cache-Control', 'no-cache')
+            self.send_header('X-Accel-Buffering', 'no')
             self.send_header('Transfer-Encoding', 'chunked')
             self.end_headers()
+
+            def _chunk(data):
+                self.wfile.write(hex(len(data))[2:].encode() + b'\r\n' + data + b'\r\n')
+                self.wfile.flush()
+
+            box = {}
+
+            def _upstream():
+                try:
+                    c2 = http.client.HTTPConnection(*OLLAMA, timeout=900)
+                    c2.request('POST', '/api/chat', body=json.dumps(payload),
+                               headers={'Content-Type': 'application/json'})
+                    box['conn'] = c2
+                    box['resp'] = c2.getresponse()
+                except Exception as exc:
+                    box['err'] = exc
+
+            th = threading.Thread(target=_upstream, daemon=True)
+            th.start()
+            while th.is_alive():
+                th.join(timeout=10)
+                if th.is_alive():
+                    try:
+                        _chunk(b'{"heartbeat":true}\n')      # 心跳，客户端忽略
+                    except Exception:
+                        break
+
+            if 'err' in box:
+                try:
+                    _chunk(json.dumps({'error': str(box['err'])}).encode() + b'\n')
+                    self.wfile.write(b'0\r\n\r\n')
+                    self.wfile.flush()
+                except Exception:
+                    pass
+                gen_release()
+                self._gen_acquired = False
+                return
+
+            resp = box['resp']
+            conn = box['conn']
             acc = []
             try:
                 while True:
@@ -860,7 +925,8 @@ class H(http.server.BaseHTTPRequestHandler):
             finally:
                 try: conn.close()
                 except Exception: pass
-            GEN_LOCK.release()
+            gen_release()
+            self._gen_acquired = False
             answer = ''.join(acc).strip()
             if answer:
                 c = db()
