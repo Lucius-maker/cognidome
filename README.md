@@ -155,3 +155,7 @@ Modelfile.example    Ollama 模型配置示例
 ## 许可证
 
 MIT
+
+## 贡献者说明
+
+Claude（Anthropic）不是本仓库的贡献者。GitHub 贡献者列表中可能出现的 Claude 条目，来自早期提交里的 `Co-Authored-By` 元数据（该提交已在后续提交中重写移除），是 GitHub 按旧提交信息生成的显示，并非实际代码贡献。本仓库代码均由 Lucius-maker 编写。
